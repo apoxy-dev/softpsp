@@ -316,6 +316,39 @@ func TestAccept(t *testing.T) {
 	}
 }
 
+// TestOpenedSPI opens packets of two SAs on one queue. Each Opened gives the SPI of the SA
+// that opened it, before and after Accept.
+func TestOpenedSPI(t *testing.T) {
+	tab := newQueues(t, 1)
+	q := tab.Queue(0)
+	spiA, a := add(t, tab, testSA())
+	spiB, b := add(t, tab, testSA())
+	if spiA == spiB {
+		t.Fatalf("two SAs have SPI %#x", spiA)
+	}
+	for i, x := range []struct {
+		s   *sender
+		spi uint32
+	}{{a, spiA}, {b, spiB}, {a, spiA}} {
+		_, o, err := q.Open(x.s.seal(t, uint32(i+1), ipPacket(src4, 60), nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := o.SPI(); got != x.spi {
+			t.Fatalf("packet %d: SPI %#x, want %#x", i, got, x.spi)
+		}
+		if err := q.Accept(o); err != nil {
+			t.Fatal(err)
+		}
+		if got := o.SPI(); got != x.spi {
+			t.Fatalf("packet %d after Accept: SPI %#x, want %#x", i, got, x.spi)
+		}
+	}
+	if got := (Opened{}).SPI(); got != 0 {
+		t.Fatalf("zero Opened: SPI %#x, want 0", got)
+	}
+}
+
 func TestHandoffLimit(t *testing.T) {
 	tab := newQueues(t, 2)
 	from, owner := tab.Queue(0), tab.Queue(1)

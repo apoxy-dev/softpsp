@@ -68,6 +68,14 @@ type Opened struct {
 	claim bool // The SA had no owner queue at Open.
 }
 
+// SPI returns the SPI of the SA that opened the packet, or 0 for the zero Opened.
+func (o Opened) SPI() uint32 {
+	if o.row == nil {
+		return 0
+	}
+	return o.row.spi
+}
+
 // Receive checks and decrypts the PSP packet pkt in place. It returns the
 // inner packet, which is in pkt, and the VNI. If another queue owns the SA, it
 // copies pkt to that queue and returns ErrHandoff. It is Open, then Accept.
