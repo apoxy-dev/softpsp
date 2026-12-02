@@ -9,7 +9,6 @@
 package keys
 
 import (
-	"errors"
 	"time"
 
 	"github.com/apoxy-dev/softpsp/engine"
@@ -18,9 +17,8 @@ import (
 // MaxLanes is the largest number of SAs that a receiver gives to one sender.
 const MaxLanes = engine.MaxQueues
 
-// ErrBusy is the Rotate error while SAs of the old master key in the other slot
-// are live.
-var ErrBusy = errors.New("keys: SAs of the other master key are still live")
+// DefaultMasterLifetime is the age at which a Receiver changes its master key.
+const DefaultMasterLifetime = time.Hour
 
 // SA is a receive SA that a receiver gives to one sender.
 type SA struct {
