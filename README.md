@@ -20,6 +20,7 @@ without notice.
 | `keys` | Receiver-created SAs: two master keys and their regular change, offers, rekeys, revokes, and the transmit SAs of a sender. |
 | `replay` | RFC 6479 anti-replay window on the 32-bit sequence number. |
 | `vtep` | Datapath contract and drivers: `tun`, `netstack`, `afxdp`. |
+| `tun` | Linux TUN device with virtio-net offload (TSO, USO, GSO, GRO) and batch I/O. |
 | `forwarder` | AF_XDP forwarder between a physical NIC and a veth. |
 | `filter` | XDP programs for the forwarder, and the XDP program of a PSP relay. |
 | `queues`, `udp`, `veth`, `permissions`, `internal/xsk` | Helpers for the packages above. |
@@ -100,4 +101,7 @@ it without the C code.
   [LICENSE-APACHE](LICENSE-APACHE). These files start with
   `SPDX-License-Identifier: Apache-2.0`, and the files that Apoxy changed say so.
 - `replay` is from WireGuard and keeps its MIT license header.
+- `tun` is the `tun` package of `golang.zx2c4.com/wireguard` at
+  `v0.0.0-20231211153847-12269c276173` (Linux only). It keeps its MIT license
+  headers and [tun/LICENSE](tun/LICENSE).
 - The eBPF C sources in `filter/ebpf` keep their GPL-2.0 license headers.

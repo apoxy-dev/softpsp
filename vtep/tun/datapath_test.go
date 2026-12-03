@@ -223,7 +223,7 @@ func (u *fakeBatchUnderlay) ReadFrames(bufs [][]byte, sizes []int) (int, error) 
 }
 
 func TestInboundBatchPlumbing(t *testing.T) {
-	// Run with the real wireguard TUN's device offset (16 >= the 10-byte
+	// Run with the real softtun device offset (16 >= the 10-byte
 	// virtio-net header) so a misplaced-offset regression shifts the payload
 	// and fails the equality checks, rather than only ever exercising 0.
 	for _, offset := range []int{0, 16} {

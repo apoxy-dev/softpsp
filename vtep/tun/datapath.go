@@ -81,7 +81,7 @@ const (
 )
 
 // Device is the overlay-side L3 TUN device the driver owns. It is the subset of
-// golang.zx2c4.com/wireguard/tun.Device the datapath uses; the real /dev/net/tun
+// github.com/apoxy-dev/softpsp/tun.Device the datapath uses; the real /dev/net/tun
 // device (device_linux.go) and the in-memory test fake both satisfy it. Packets
 // are raw L3 IP (the device is opened IFF_NO_PI); Read/Write take a fixed offset
 // (Config.DeviceOffset) so the device implementation has the headroom it needs.
@@ -143,7 +143,7 @@ type Config struct {
 	// Close.
 	Underlay Underlay
 	// DeviceOffset is the read/write headroom offset into Device buffers. The real
-	// wireguard TUN needs >= virtioNetHdrLen (10); device_linux.go uses 16. The
+	// softtun device needs >= virtioNetHdrLen (10); device_linux.go uses 16. The
 	// test fake uses 0. Negative values are treated as 0.
 	DeviceOffset int
 	// InnerMTU is the overlay MTU; 0 uses defaultInnerMTU (1280). It sizes the TUN
@@ -560,7 +560,7 @@ func (d *Datapath) writeFrames(frames [][]byte) error {
 
 // isClosedErr reports whether err is the benign "the device/socket was closed"
 // signal that means a clean shutdown. It covers net.ErrClosed, os.ErrClosed, and
-// the wireguard TUN's textual close error.
+// the softtun device's textual close error.
 func isClosedErr(err error) bool {
 	if err == nil {
 		return false

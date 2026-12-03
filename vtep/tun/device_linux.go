@@ -11,17 +11,17 @@ import (
 	"net/netip"
 	"time"
 
+	softtun "github.com/apoxy-dev/softpsp/tun"
 	"github.com/apoxy-dev/softpsp/vtep"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
-	wgtun "golang.zx2c4.com/wireguard/tun"
 )
 
-// tunDeviceOffset is the read/write headroom the wireguard TUN device requires.
+// tunDeviceOffset is the read/write headroom the softtun device requires.
 // CreateTUN opens the device with IFF_VNET_HDR, so Write must leave at least
 // virtioNetHdrLen (10) bytes before the packet for the device to prepend the
-// virtio-net header in place. 16 (matching wireguard/device.MessageTransportHeaderSize)
-// is the conventional value and keeps the packet word-aligned.
+// virtio-net header in place. 16 (the wireguard-go transport header size) is
+// the conventional value and keeps the packet word-aligned.
 const tunDeviceOffset = 16
 
 // OpenConfig configures Open. Engine, Name and UnderlayBind are required.
@@ -58,7 +58,7 @@ func Open(cfg OpenConfig) (*Datapath, error) {
 		mtu = defaultInnerMTU
 	}
 
-	dev, err := wgtun.CreateTUN(cfg.Name, mtu)
+	dev, err := softtun.CreateTUN(cfg.Name, mtu)
 	if err != nil {
 		return nil, fmt.Errorf("tun datapath: create TUN %q: %w", cfg.Name, err)
 	}
