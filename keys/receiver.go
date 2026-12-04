@@ -15,16 +15,33 @@ import (
 	"github.com/apoxy-dev/softpsp/psp"
 )
 
-// Receiver creates the SAs of one RxTable. It keeps two master keys, and bit 31
+// Store keeps the receive SAs of a Receiver. *engine.RxTable keeps the SAs and
+// opens their packets. *engine.KeyStore keeps only the SPIs and the keys, for
+// another data plane that opens the packets.
+type Store interface {
+	// Add must not keep the Master of the RxSA, because the Receiver writes
+	// zeros over the old master key at a change.
+	Add(engine.RxSA) (spi uint32, key []byte, err error)
+	Delete(spi uint32) bool
+	// Stats gives the highest accepted sequence number of an SA in Seq. The
+	// Receiver uses it as the packet count for the rekey.
+	Stats(spi uint32) (engine.RxStats, bool)
+	Lifetime() time.Duration
+	Queues() int // 1 or more.
+}
+
+// Receiver creates the SAs of one Store. It keeps two master keys, and bit 31
 // of each SPI selects one.
 //
-// An SA is rekeyed at 3/4 of its lifetime or packet limit (no packet count for a
-// trunk SA). The SA that a rekey replaces stays for at most 1/4 of the lifetime.
+// The Receiver rekeys an SA at 3/4 of its lifetime or of its packet limit.
+// The packet count is the sequence number from Store.Stats. An RxTable does
+// not count it for a trunk SA, because the relay opens those packets itself.
+// The SA that a rekey replaces stays for at most 1/4 of the lifetime.
 //
 // Tick changes the master key when it is MasterLifetime old. Each SA of the old
 // master key stays until it expires, at most one SA lifetime after the change.
 type Receiver struct {
-	table      *engine.RxTable
+	table      Store
 	version    psp.Version
 	lifetime   time.Duration
 	masterLife time.Duration
@@ -49,8 +66,8 @@ type ReceiverConfig struct {
 // ReceiverStats counts the master key changes of a Receiver.
 type ReceiverStats struct {
 	Rotations uint64 // Master key changes.
-	// Forced counts the SAs that a change deleted at once, because the other
-	// slot still had SAs.
+	// Forced counts the SAs that a change deleted at once, because their SPIs
+	// had the master key index of the new key.
 	Forced uint64
 }
 
@@ -93,7 +110,7 @@ type Update struct {
 }
 
 // NewReceiver returns a Receiver with a new master key.
-func NewReceiver(t *engine.RxTable, cfg ReceiverConfig) (*Receiver, error) {
+func NewReceiver(t Store, cfg ReceiverConfig) (*Receiver, error) {
 	if !cfg.Version.Valid() {
 		return nil, psp.ErrVersion
 	}
@@ -103,8 +120,9 @@ func NewReceiver(t *engine.RxTable, cfg ReceiverConfig) (*Receiver, error) {
 	// The master lifetime must be longer than the SA lifetime. Then, at a change
 	// by age on the monotonic clock, all SAs of the master key before the old one
 	// expired, and the change deletes none of them early.
-	if cfg.MasterLifetime <= t.Lifetime() {
-		return nil, fmt.Errorf("keys: master lifetime must be longer than the SA lifetime %v, got %v", t.Lifetime(), cfg.MasterLifetime)
+	life := t.Lifetime()
+	if cfg.MasterLifetime <= life {
+		return nil, fmt.Errorf("keys: master lifetime must be longer than the SA lifetime %v, got %v", life, cfg.MasterLifetime)
 	}
 	m, err := newMaster()
 	if err != nil {
@@ -113,7 +131,7 @@ func NewReceiver(t *engine.RxTable, cfg ReceiverConfig) (*Receiver, error) {
 	r := &Receiver{
 		table:      t,
 		version:    cfg.Version,
-		lifetime:   t.Lifetime(),
+		lifetime:   life,
 		masterLife: cfg.MasterLifetime,
 		peers:      map[*Peer]struct{}{},
 	}
@@ -201,8 +219,8 @@ func (r *Receiver) aged(now time.Time) bool {
 	return now.Sub(r.born) >= r.masterLife || now.Round(0).Sub(r.born.Round(0)) >= r.masterLife
 }
 
-// rotate puts a new master key in the other slot. The SAs of the old master key
-// stay until their own end. r.mu must be held.
+// rotate puts a new master key at the other master key index. The SAs of the
+// old master key stay until their own end. r.mu must be held.
 func (r *Receiver) rotate(now time.Time) error {
 	m, err := newMaster()
 	if err != nil {
@@ -210,15 +228,15 @@ func (r *Receiver) rotate(now time.Time) error {
 	}
 	old, next := r.cur, 1-r.cur
 	for p := range r.peers {
-		// The SAs that ended free the other slot. The SAs of the master key
-		// before the old one that did not end are deleted to free it.
+		// Delete the SAs that expired. Then delete the SAs that still use the
+		// master key index of the new key, and count them as forced.
 		p.expire(now)
 		r.stats.Forced += uint64(p.remove(func(sa *rxSA) bool { return psp.MasterKeyIndex(sa.spi) == next }))
 		if p.closed && p.empty() {
 			delete(r.peers, p)
 		}
 	}
-	// The rows keep their AEAD, so the old master key is not necessary again.
+	// Each SA already has its own key, so nothing needs the old master key again.
 	clear(r.masters[old])
 	r.masters[old], r.masters[next], r.cur = nil, m, next
 	r.born = now
@@ -264,6 +282,33 @@ func (p *Peer) Refused(spis []uint32, now time.Time) (Request, error) {
 	return Request{Op: OpOffer, SAs: sas}, nil
 }
 
+// PeerSA is a receive SA of a Peer.
+type PeerSA struct {
+	SPI     uint32
+	Lane    int
+	VNI     uint32
+	Expires time.Time
+	// Current is true for the SA of its lane, and false for an SA that a later
+	// SA of the lane replaced.
+	Current bool
+}
+
+// SAs returns the receive SAs of the peer.
+func (p *Peer) SAs() []PeerSA {
+	p.r.mu.Lock()
+	defer p.r.mu.Unlock()
+	out := make([]PeerSA, 0, len(p.lanes)+len(p.old))
+	for _, sa := range p.lanes {
+		if sa != nil {
+			out = append(out, PeerSA{SPI: sa.spi, Lane: sa.lane, VNI: p.cfg.VNI, Expires: sa.expires, Current: true})
+		}
+	}
+	for _, sa := range p.old {
+		out = append(out, PeerSA{SPI: sa.spi, Lane: sa.lane, VNI: p.cfg.VNI, Expires: sa.expires})
+	}
+	return out
+}
+
 // Revoke deletes all SAs of the peer and returns the request for the sender.
 // A later Offer gives the peer new SAs.
 func (p *Peer) Revoke() Request {
@@ -287,7 +332,8 @@ func (p *Peer) Revoke() Request {
 }
 
 // Close stops rekeys for the peer, for example when its session closes. Its
-// SAs stay until they expire, or until a master key change frees their slot.
+// SAs stay until they expire, or until a master key change needs their
+// master key index.
 func (p *Peer) Close() {
 	p.r.mu.Lock()
 	defer p.r.mu.Unlock()

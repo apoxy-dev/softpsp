@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bytes"
 	"crypto/cipher"
 	"fmt"
 	"sync/atomic"
@@ -17,6 +18,7 @@ type TxSA struct {
 	vni     uint32
 	version psp.Version
 	limit   uint32
+	key     []byte // A copy of the key that the receiver gave.
 	aead    cipher.AEAD
 	next    atomic.Uint64 // Next sequence number. The IV has the same value.
 }
@@ -40,11 +42,15 @@ func NewTxSA(spi uint32, key []byte, vni uint32, mtu int) (*TxSA, error) {
 	if len(key) == psp.AESGCM256.KeyLen() {
 		v = psp.AESGCM256
 	}
-	return &TxSA{spi: spi, vni: vni, version: v, limit: psp.PacketLimit(mtu), aead: aead}, nil
+	return &TxSA{spi: spi, vni: vni, version: v, limit: psp.PacketLimit(mtu), key: bytes.Clone(key), aead: aead}, nil
 }
 
 // SPI returns the SPI of the SA.
 func (s *TxSA) SPI() uint32 { return s.spi }
+
+// Key returns a copy of the key of the SA, for example for another data plane.
+// A change of the copy does not change the SA.
+func (s *TxSA) Key() []byte { return bytes.Clone(s.key) }
 
 // Seal encrypts the inner IP packet to dst with the next sequence number and
 // returns the PSP packet length. It returns ErrLimit when the SA has no

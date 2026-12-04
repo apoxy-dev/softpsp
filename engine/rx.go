@@ -101,17 +101,90 @@ type RxStats struct {
 // RxTable holds the receive rows and the receive queues.
 type RxTable struct {
 	rows     []atomic.Pointer[rxRow]
-	rowBits  uint
-	rowMask  uint32
 	lifetime time.Duration
 	queues   []*RxQueue
 
-	mu    sync.Mutex // Serializes Add, Delete and Expire.
-	next  []uint32   // For each row, the random SPI bits of the next Add.
-	left  []uint32   // For each row, how many new SPIs it can still give.
-	free  []uint32   // FIFO ring of free rows, so that rows are used in turn.
+	mu      sync.Mutex // Serializes Add, Delete and Expire, and guards the free rows.
+	spiRows            // Gives a new SPI to each Add.
+}
+
+// spiRows gives a new SPI to each SA of a table. Bit 31 of the SPI is the
+// master key index, and the low bits are the row, from 1. Each row counts up
+// from a random value and never gives the same SPI twice, because the SA key
+// comes from the master key and the SPI.
+type spiRows struct {
+	rowBits uint
+	rowMask uint32
+	next    []uint32 // For each row, the random SPI bits of the next SPI.
+	left    []uint32 // For each row, how many new SPIs it can still give.
+	// The free rows, oldest first. take uses the oldest one, so that all rows
+	// use up their SPIs at the same rate.
+	free  []uint32
 	head  int
 	nfree int
+}
+
+// checkRowBits returns the row bits of a config: 1 to 24, or DefaultRowBits
+// for 0.
+func checkRowBits(rowBits int) (int, error) {
+	if rowBits == 0 {
+		return DefaultRowBits, nil
+	}
+	if rowBits < 1 || rowBits > maxRowBits {
+		return 0, fmt.Errorf("engine: RowBits must be 1 to %d, got %d", maxRowBits, rowBits)
+	}
+	return rowBits, nil
+}
+
+// newSPIRows returns the SPIs of 2^rowBits rows. Row 0 gives no SPI. rowBits
+// must come from checkRowBits.
+func newSPIRows(rowBits int) spiRows {
+	n := 1 << rowBits
+	s := spiRows{
+		rowBits: uint(rowBits),
+		rowMask: uint32(n - 1),
+		next:    make([]uint32, n),
+		left:    make([]uint32, n),
+		free:    make([]uint32, n),
+	}
+	seed := make([]byte, 4*n)
+	rand.Read(seed) // crypto/rand.Read never returns an error.
+	for r := 1; r < n; r++ {
+		s.next[r] = binary.LittleEndian.Uint32(seed[4*r:])
+		s.left[r] = 1 << (31 - s.rowBits)
+		s.release(uint32(r))
+	}
+	return s
+}
+
+// take gives sa a new SPI in a free row, and returns the SPI, the row and the SA
+// key.
+func (s *spiRows) take(sa *RxSA) (spi, row uint32, key []byte, err error) {
+	if s.nfree == 0 {
+		return 0, 0, nil, ErrFull
+	}
+	r := s.free[s.head]
+	s.head = (s.head + 1) % len(s.free)
+	s.nfree--
+	hi := s.next[r] & (1<<(31-s.rowBits) - 1)
+	s.next[r]++
+	s.left[r]--
+	spi = uint32(sa.MasterIndex)<<31 | hi<<s.rowBits | r
+	if key, err = psp.DeriveSAKey(sa.Master, spi, sa.Version); err != nil {
+		s.release(r)
+		return 0, 0, nil, err
+	}
+	return spi, r, key, nil
+}
+
+// release adds row r after the other free rows, if it can still give a new
+// SPI.
+func (s *spiRows) release(r uint32) {
+	if s.left[r] == 0 {
+		return
+	}
+	s.free[(s.head+s.nfree)%len(s.free)] = r
+	s.nfree++
 }
 
 type rxRow struct {
@@ -138,8 +211,9 @@ type rxRow struct {
 
 // NewRxTable returns an empty receive table.
 func NewRxTable(cfg RxConfig) (*RxTable, error) {
-	if cfg.RowBits == 0 {
-		cfg.RowBits = DefaultRowBits
+	rowBits, err := checkRowBits(cfg.RowBits)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Lifetime == 0 {
 		cfg.Lifetime = DefaultLifetime
@@ -147,60 +221,49 @@ func NewRxTable(cfg RxConfig) (*RxTable, error) {
 	if cfg.Queues == 0 {
 		cfg.Queues = 1
 	}
-	if cfg.RowBits < 1 || cfg.RowBits > maxRowBits {
-		return nil, fmt.Errorf("engine: RowBits must be 1 to %d, got %d", maxRowBits, cfg.RowBits)
-	}
 	if cfg.Lifetime < 0 {
 		return nil, fmt.Errorf("engine: Lifetime must be positive, got %v", cfg.Lifetime)
 	}
 	if cfg.Queues < 1 || cfg.Queues > MaxQueues {
 		return nil, fmt.Errorf("engine: Queues must be 1 to %d, got %d", MaxQueues, cfg.Queues)
 	}
-	n := 1 << cfg.RowBits
-	t := &RxTable{
-		rows:     make([]atomic.Pointer[rxRow], n),
-		rowBits:  uint(cfg.RowBits),
-		rowMask:  uint32(n - 1),
-		lifetime: cfg.Lifetime,
-		next:     make([]uint32, n),
-		left:     make([]uint32, n),
-		free:     make([]uint32, n),
-	}
+	ids := newSPIRows(rowBits)
+	t := &RxTable{rows: make([]atomic.Pointer[rxRow], len(ids.next)), lifetime: cfg.Lifetime, spiRows: ids}
 	for i := range cfg.Queues {
 		t.queues = append(t.queues, newRxQueue(t, i))
 	}
-	seed := make([]byte, 4*n)
-	if _, err := rand.Read(seed); err != nil {
-		return nil, err
-	}
-	for r := 1; r < n; r++ {
-		t.next[r] = binary.LittleEndian.Uint32(seed[4*r:])
-		t.left[r] = 1 << (31 - t.rowBits)
-		t.release(uint32(r))
-	}
 	return t, nil
+}
+
+// check returns the error of an SA for a table with the given number of
+// queues, or nil.
+func (sa *RxSA) check(queues int) error {
+	switch {
+	case len(sa.Master) != psp.MasterKeyLen:
+		return fmt.Errorf("engine: master key must be %d bytes, got %d", psp.MasterKeyLen, len(sa.Master))
+	case sa.MasterIndex < 0 || sa.MasterIndex >= psp.NumMasterKeys:
+		return fmt.Errorf("engine: master key index must be 0 or 1, got %d", sa.MasterIndex)
+	case !sa.Version.Valid():
+		return psp.ErrVersion
+	case sa.VNI > psp.MaxVNI:
+		return psp.ErrVNI
+	case sa.MTU <= 0:
+		return fmt.Errorf("engine: MTU must be positive, got %d", sa.MTU)
+	case sa.Lane != AnyQueue && (sa.Lane < 0 || sa.Lane >= queues):
+		return fmt.Errorf("engine: lane must be AnyQueue or 0 to %d, got %d", queues-1, sa.Lane)
+	case sa.Trunk && (sa.VNI != 0 || sa.Sources != nil):
+		return errors.New("engine: a trunk SA has no VNI and no source check")
+	case !sa.Trunk && sa.Sources == nil:
+		return errors.New("engine: no source check")
+	}
+	return nil
 }
 
 // Add installs a receive SA in a free row. It returns the SPI and the SA key,
 // which the receiver gives to the sender.
 func (t *RxTable) Add(sa RxSA) (uint32, []byte, error) {
-	switch {
-	case len(sa.Master) != psp.MasterKeyLen:
-		return 0, nil, fmt.Errorf("engine: master key must be %d bytes, got %d", psp.MasterKeyLen, len(sa.Master))
-	case sa.MasterIndex < 0 || sa.MasterIndex >= psp.NumMasterKeys:
-		return 0, nil, fmt.Errorf("engine: master key index must be 0 or 1, got %d", sa.MasterIndex)
-	case !sa.Version.Valid():
-		return 0, nil, psp.ErrVersion
-	case sa.VNI > psp.MaxVNI:
-		return 0, nil, psp.ErrVNI
-	case sa.MTU <= 0:
-		return 0, nil, fmt.Errorf("engine: MTU must be positive, got %d", sa.MTU)
-	case sa.Lane != AnyQueue && (sa.Lane < 0 || sa.Lane >= len(t.queues)):
-		return 0, nil, fmt.Errorf("engine: lane must be AnyQueue or 0 to %d, got %d", len(t.queues)-1, sa.Lane)
-	case sa.Trunk && (sa.VNI != 0 || sa.Sources != nil):
-		return 0, nil, errors.New("engine: a trunk SA has no VNI and no source check")
-	case !sa.Trunk && sa.Sources == nil:
-		return 0, nil, errors.New("engine: no source check")
+	if err := sa.check(len(t.queues)); err != nil {
+		return 0, nil, err
 	}
 	if sa.Trunk {
 		// An inner IP packet of the SA then fails the source check.
@@ -209,20 +272,8 @@ func (t *RxTable) Add(sa RxSA) (uint32, []byte, error) {
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.nfree == 0 {
-		return 0, nil, ErrFull
-	}
-	r := t.free[t.head]
-	t.head = (t.head + 1) % len(t.free)
-	t.nfree--
-
-	hi := t.next[r] & (1<<(31-t.rowBits) - 1)
-	spi := uint32(sa.MasterIndex)<<31 | hi<<t.rowBits | r
-	t.next[r]++
-	t.left[r]--
-	key, err := psp.DeriveSAKey(sa.Master, spi, sa.Version)
+	spi, r, key, err := t.take(&sa)
 	if err != nil {
-		t.release(r)
 		return 0, nil, err
 	}
 	aead, err := psp.NewAEAD(key)
@@ -329,14 +380,4 @@ func innerSource(inner []byte) (netip.Addr, bool) {
 func (t *RxTable) remove(r uint32) {
 	t.rows[r].Store(nil)
 	t.release(r)
-}
-
-// release puts row r at the end of the free ring, if it can still give a new
-// SPI. t.mu must be held.
-func (t *RxTable) release(r uint32) {
-	if t.left[r] == 0 {
-		return
-	}
-	t.free[(t.head+t.nfree)%len(t.free)] = r
-	t.nfree++
 }

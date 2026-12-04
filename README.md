@@ -16,7 +16,7 @@ without notice.
 | --- | --- |
 | `psp` | PSP tunnel-mode packet codec, key derivation (AES-CMAC KDF) and the SPI master key index. |
 | `interop` | Checks of `psp` against the [google/psp](https://github.com/google/psp) reference code. |
-| `engine` | Packet engine. Receive SA rows: SPI lookup, decryption, VNI, source, packet limit and replay checks. Receive queues: each SA has one owner queue, and other queues hand its packets to it. Transmit SAs. Trunk SAs between two relays: no VNI and no source check, so Receive and Open accept none of their packets; the relay opens them itself. Routes (cryptokey routing): inner prefix to peer, for the send side and the source check; changes are one route at a time. |
+| `engine` | Packet engine. Receive SA rows: SPI lookup, decryption, VNI, source, packet limit and replay checks. Receive queues: each SA has one owner queue, and other queues hand its packets to it. Transmit SAs. Trunk SAs between two relays: no VNI and no source check, so Receive and Open accept none of their packets; the relay opens them itself. A key store: the SPIs and the keys of receive SAs whose packets another data plane opens. Routes (cryptokey routing): inner prefix to peer, for the send side and the source check; changes are one route at a time. |
 | `keys` | Receiver-created SAs: two master keys and their regular change, offers, rekeys, revokes, and the transmit SAs of a sender. |
 | `replay` | RFC 6479 anti-replay window on the 32-bit sequence number. |
 | `vtep` | Datapath contract and drivers: `tun`, `netstack`, `afxdp`. |
@@ -36,8 +36,8 @@ lifetime of the table (`engine.DefaultLifetime`, 10 minutes).
 
 At a change:
 
-1. The receiver makes a new master key in the other SPI slot, and writes zeros
-   over the bytes of the old master key.
+1. The receiver makes a new master key at the other master key index (bit 31
+   of the SPI), and writes zeros over the bytes of the old master key.
 2. The SAs of the old master key do not change. Each lane gets its usual rekey
    at 3/4 of the SA lifetime or packet limit, and the new SAs come from the new
    master key. Each SA of the old master key stays until it expires.
@@ -52,13 +52,16 @@ The guarantee: after the first `Tick` at or after one SA lifetime from the
 change, no SA of the old master key opens a packet. This is true also when a
 rekey fails or when the sender does not get it. The receiver made each SA of
 the old master key
-before the change, so the SA expires at most one SA lifetime after it, and
-`Tick` deletes it at its first call at or after its end. A receive queue that
-starts to open a packet after the return of that call finds no SA. The ends
-count on the monotonic clock when the calls get their times from `time.Now` or
-a `time.Ticker`. Call `Tick` about once a second, and much more often than 1/4
-of the SA lifetime, so that a rekey has time to reach the sender before the SA
-that it replaces ends.
+before the change, so each such SA expires at most one SA lifetime after the
+change. With an `RxTable`, the first `Tick` at or after the expiry deletes the
+SA, and a receive queue that starts to open a packet after that call returns
+finds no SA. With a `KeyStore`, another data plane opens the packets, and it
+must stop each SA itself: at the expiry that `Peer.SAs` gives, or when
+`Peer.SAs` no longer shows the SA. The expiry times count on the monotonic
+clock when the calls get their times from `time.Now` or a `time.Ticker`. Call
+`Tick` about once a second. It must run much more often than 1/4 of the SA
+lifetime, so that a rekey can reach the sender before the SA that it replaces
+expires.
 
 Limits of the key erasure:
 
@@ -66,8 +69,8 @@ Limits of the key erasure:
 - The AES key schedules of the KDF and of each SA AEAD are freed without
   zeros.
 - SA keys have copies in Requests, in the buffers of the caller and the
-  transport, and in the transmit SAs of the sender. These copies stay until
-  the code that holds them drops them.
+  transport, in the transmit SAs of the sender, and in a key store. These
+  copies stay until the code that holds them drops them.
 - Go copies stacks when they grow, the garbage collector does not write zeros
   over freed memory, and swap or a core dump can keep keys.
 
