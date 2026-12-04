@@ -31,37 +31,34 @@ without notice.
 `ReceiverConfig.MasterLifetime` old (`keys.DefaultMasterLifetime`, 1 hour). It
 counts the age on the wall clock and on the monotonic clock, and the first
 clock to reach the lifetime causes the change. `Rotate` makes the change at
-once.
+once. `NewReceiver` refuses a master lifetime that is not longer than the SA
+lifetime of the table (`engine.DefaultLifetime`, 10 minutes).
 
-At a change at time R:
+At a change:
 
 1. The receiver makes a new master key in the other SPI slot, and writes zeros
    over the bytes of the old master key.
-2. Each SA of the old master key ends at R+V or at its own end, if that is
-   earlier. V is min(SA lifetime, master lifetime)/4, 2.5 minutes by default.
-   This applies to open peers and to closed peers.
-3. Each lane of an open peer becomes due between R and R+V/2, unless it was
-   due before R. The time comes from the SPI, so that many peers do not rekey
-   at the same time. `Tick` gives
-   the rekeys, and `Update.Ends` tells the caller that the old SAs end at R+V.
-4. If the other slot still has SAs, the receiver deletes them at once and
-   counts them in `Stats().Forced`. This occurs only when a change comes
-   before R+V of the change before it, by `Tick` or by `Rotate`: a `Rotate`
-   call, or a wall clock jump or a host sleep that makes the age reach the
-   lifetime early. The change is never put off.
+2. The SAs of the old master key do not change. Each lane gets its usual rekey
+   at 3/4 of the SA lifetime or packet limit, and the new SAs come from the new
+   master key. Each SA of the old master key stays until it expires.
+3. If SAs of the master key before the old one are still there, the receiver
+   deletes them at once, because the new key takes their master key index. It
+   counts them in `Stats().Forced`. This occurs only when a change comes less
+   than one SA lifetime after the change before it: a `Rotate` call, or a wall
+   clock jump or a host sleep that makes the age reach the lifetime early. The
+   receiver never puts the change off.
 
-The guarantee: no SA of a master key opens a packet after R+V. `Tick` deletes
-these SAs at its first call at or after R+V, whether or not the sender got the
-new SAs, so the exact cutoff is the return of that call. A receive queue that
-starts to open a packet after this return finds no SA. R+V counts on the
-monotonic clock, as each SA lifetime does. Call `Tick` about once a second,
-and more often than V/2, so that each lane gets its rekey before R+V. A rekey
-also needs free rows in the table: one for each due lane of the peer, because
-`Tick` makes the SAs of one peer together. If they do not fit, `Tick` returns
-`engine.ErrFull` with the Updates that it could make, the lanes of that peer
-stay due, and their old SAs still end at R+V. If V is zero (an SA lifetime or
-a master lifetime of less than 4 ns), the Tick of the change deletes the old
-SAs, and the open lanes get their rekeys in the same Tick, with no overlap.
+The guarantee: after the first `Tick` at or after one SA lifetime from the
+change, no SA of the old master key opens a packet. This is true also when a
+rekey fails or when the sender does not get it. The receiver made each SA of
+the old master key
+before the change, so the SA expires at most one SA lifetime after it, and
+`Tick` deletes it at its first call at or after its end. A receive queue that
+starts to open a packet after the return of that call finds no SA. The ends
+count on the monotonic clock when the calls get their times from `time.Now` or
+a `time.Ticker`. Call `Tick` about once a second, and much more often than 1/4
+of the SA lifetime, so that a rekey has time to reach the sender before the SA
+that it replaces ends.
 
 Limits of the key erasure:
 

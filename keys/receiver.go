@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/bits"
 	"net/netip"
 	"slices"
 	"sync"
@@ -22,9 +21,8 @@ import (
 // An SA is rekeyed at 3/4 of its lifetime or packet limit (no packet count for a
 // trunk SA). The SA that a rekey replaces stays for at most 1/4 of the lifetime.
 //
-// Tick changes the master key when it is MasterLifetime old. If the change is at
-// time R, the SAs of the old master key end at R+V, with V = min(lifetime,
-// MasterLifetime)/4. The lanes of open peers become due before R+V/2.
+// Tick changes the master key when it is MasterLifetime old. Each SA of the old
+// master key stays until it expires, at most one SA lifetime after the change.
 type Receiver struct {
 	table      *engine.RxTable
 	version    psp.Version
@@ -44,7 +42,7 @@ type Receiver struct {
 type ReceiverConfig struct {
 	Version psp.Version // Version of the SAs.
 	// MasterLifetime is the age at which Tick changes the master key. Zero
-	// means DefaultMasterLifetime.
+	// means DefaultMasterLifetime. It must be longer than the SA lifetime.
 	MasterLifetime time.Duration
 }
 
@@ -92,10 +90,6 @@ type rxSA struct {
 type Update struct {
 	Peer *Peer
 	Request
-	// Ends is the earliest end of the SAs that the Request replaces, or zero if
-	// it replaces none. If the sender does not apply it, the packets of the SA
-	// that ends first drop from the first Tick at or after Ends.
-	Ends time.Time
 }
 
 // NewReceiver returns a Receiver with a new master key.
@@ -103,11 +97,14 @@ func NewReceiver(t *engine.RxTable, cfg ReceiverConfig) (*Receiver, error) {
 	if !cfg.Version.Valid() {
 		return nil, psp.ErrVersion
 	}
-	if cfg.MasterLifetime < 0 {
-		return nil, fmt.Errorf("keys: master lifetime must not be negative, got %v", cfg.MasterLifetime)
-	}
 	if cfg.MasterLifetime == 0 {
 		cfg.MasterLifetime = DefaultMasterLifetime
+	}
+	// The master lifetime must be longer than the SA lifetime. Then, at a change
+	// by age on the monotonic clock, all SAs of the master key before the old one
+	// expired, and the change deletes none of them early.
+	if cfg.MasterLifetime <= t.Lifetime() {
+		return nil, fmt.Errorf("keys: master lifetime must be longer than the SA lifetime %v, got %v", t.Lifetime(), cfg.MasterLifetime)
 	}
 	m, err := newMaster()
 	if err != nil {
@@ -124,8 +121,7 @@ func NewReceiver(t *engine.RxTable, cfg ReceiverConfig) (*Receiver, error) {
 	return r, nil
 }
 
-// Rotate changes the master key now, as Tick does at MasterLifetime. The next
-// Tick returns the rekeys that are due.
+// Rotate changes the master key now, as Tick does at MasterLifetime.
 func (r *Receiver) Rotate(now time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -154,9 +150,9 @@ func (r *Receiver) NewPeer(cfg PeerConfig) (*Peer, error) {
 
 // Tick deletes the SAs whose time ended, changes the master key when it is
 // MasterLifetime old, and rekeys the SAs of open peers that are due. The caller
-// sends each Update to its sender. Call it about once a second, and more often
-// than V/2. It returns the Updates that it made and the first error, and the
-// failed lanes are due again at the next Tick.
+// sends each Update to its sender. Call it about once a second. It returns the
+// Updates that it made and the first error, and the failed lanes are due again
+// at the next Tick.
 func (r *Receiver) Tick(now time.Time) ([]Update, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -182,14 +178,14 @@ func (r *Receiver) Tick(now time.Time) ([]Update, error) {
 		if len(due) == 0 {
 			continue
 		}
-		sas, ends, err := p.replace(due, now)
+		sas, err := p.replace(due, now)
 		if err != nil {
 			if first == nil {
 				first = err
 			}
 			continue
 		}
-		ups = append(ups, Update{Peer: p, Request: Request{Op: OpRekey, SAs: sas}, Ends: ends})
+		ups = append(ups, Update{Peer: p, Request: Request{Op: OpRekey, SAs: sas}})
 	}
 	return ups, first
 }
@@ -206,16 +202,13 @@ func (r *Receiver) aged(now time.Time) bool {
 }
 
 // rotate puts a new master key in the other slot. The SAs of the old master key
-// end at now+V, and the lanes of open peers become due before now+V/2, spread
-// by SPI. r.mu must be held.
+// stay until their own end. r.mu must be held.
 func (r *Receiver) rotate(now time.Time) error {
 	m, err := newMaster()
 	if err != nil {
 		return err
 	}
 	old, next := r.cur, 1-r.cur
-	v := min(r.lifetime, r.masterLife) / 4
-	end := now.Add(v)
 	for p := range r.peers {
 		// The SAs that ended free the other slot. The SAs of the master key
 		// before the old one that did not end are deleted to free it.
@@ -223,25 +216,6 @@ func (r *Receiver) rotate(now time.Time) error {
 		r.stats.Forced += uint64(p.remove(func(sa *rxSA) bool { return psp.MasterKeyIndex(sa.spi) == next }))
 		if p.closed && p.empty() {
 			delete(r.peers, p)
-			continue
-		}
-		for _, sa := range p.old {
-			if end.Before(sa.expires) {
-				sa.expires = end
-			}
-		}
-		for _, sa := range p.lanes {
-			if sa == nil {
-				continue
-			}
-			if end.Before(sa.expires) {
-				sa.expires = end
-			}
-			// A lane that was due before stays due. An SA lives L/4 >= V after
-			// its rekey time, so a later rekey time is safe.
-			if !sa.rekeyAt.Before(now) {
-				sa.rekeyAt = now.Add(spread(sa.spi, v/2))
-			}
 		}
 	}
 	// The rows keep their AEAD, so the old master key is not necessary again.
@@ -250,13 +224,6 @@ func (r *Receiver) rotate(now time.Time) error {
 	r.born = now
 	r.stats.Rotations++
 	return nil
-}
-
-// spread maps spi to [0, d). It spreads the rekeys after a master key change,
-// so that the lanes of many peers are not due at the same time.
-func spread(spi uint32, d time.Duration) time.Duration {
-	hi, _ := bits.Mul64(uint64(spi)*0x9e3779b97f4a7c15, uint64(d))
-	return time.Duration(hi)
 }
 
 // Offer creates a new SA for each lane and opens the peer for rekeys. SAs from
@@ -268,7 +235,7 @@ func (p *Peer) Offer(now time.Time) (Request, error) {
 	for i := range lanes {
 		lanes[i] = i
 	}
-	sas, _, err := p.replace(lanes, now)
+	sas, err := p.replace(lanes, now)
 	if err != nil {
 		return Request{}, err
 	}
@@ -290,7 +257,7 @@ func (p *Peer) Refused(spis []uint32, now time.Time) (Request, error) {
 			lanes = append(lanes, i)
 		}
 	}
-	sas, _, err := p.replace(lanes, now)
+	sas, err := p.replace(lanes, now)
 	if err != nil {
 		return Request{}, err
 	}
@@ -320,7 +287,7 @@ func (p *Peer) Revoke() Request {
 }
 
 // Close stops rekeys for the peer, for example when its session closes. Its
-// SAs stay until they expire or until a master key change ends them.
+// SAs stay until they expire, or until a master key change frees their slot.
 func (p *Peer) Close() {
 	p.r.mu.Lock()
 	defer p.r.mu.Unlock()
@@ -328,9 +295,9 @@ func (p *Peer) Close() {
 }
 
 // replace creates a new SA for each lane. The SAs that they replace stay for
-// at most 1/4 of the lifetime, and ends is the earliest end of them. If one
-// create fails, it deletes the new SAs and changes nothing. r.mu must be held.
-func (p *Peer) replace(lanes []int, now time.Time) (_ []SA, ends time.Time, _ error) {
+// at most 1/4 of the lifetime. If one create fails, it deletes the new SAs and
+// changes nothing. r.mu must be held.
+func (p *Peer) replace(lanes []int, now time.Time) ([]SA, error) {
 	r := p.r
 	sas := make([]SA, 0, len(lanes))
 	made := make([]*rxSA, 0, len(lanes))
@@ -353,7 +320,7 @@ func (p *Peer) replace(lanes []int, now time.Time) (_ []SA, ends time.Time, _ er
 			for _, sa := range made {
 				r.delete(sa)
 			}
-			return nil, time.Time{}, err
+			return nil, err
 		}
 		r.live[r.cur]++
 		limit := psp.PacketLimit(p.cfg.MTU)
@@ -375,14 +342,11 @@ func (p *Peer) replace(lanes []int, now time.Time) (_ []SA, ends time.Time, _ er
 			if end.Before(prev.expires) {
 				prev.expires = end
 			}
-			if ends.IsZero() || prev.expires.Before(ends) {
-				ends = prev.expires
-			}
 			p.old = append(p.old, prev)
 		}
 		p.lanes[sa.lane] = sa
 	}
-	return sas, ends, nil
+	return sas, nil
 }
 
 // expire deletes the SAs whose time ended. r.mu must be held.
