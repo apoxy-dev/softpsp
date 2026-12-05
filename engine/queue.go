@@ -90,6 +90,22 @@ func (q *RxQueue) Receive(pkt []byte) ([]byte, uint32, error) {
 	return inner, o.VNI, nil
 }
 
+// Admit checks the header and the SA of pkt before a copy or a decrypt, and
+// returns the SPI. It writes only atomic counters.
+func (q *RxQueue) Admit(pkt []byte) (uint32, error) {
+	h, err := psp.ParseHeader(pkt)
+	if err != nil {
+		q.nomatch.Add(1)
+		return 0, err
+	}
+	row := q.t.rows[h.SPI&q.t.rowMask].Load()
+	if row == nil || row.spi != h.SPI || row.version != h.Version {
+		q.nomatch.Add(1)
+		return 0, ErrUnknownSA
+	}
+	return h.SPI, nil
+}
+
 // Open is Receive without the replay window. It writes only atomic counters,
 // so many goroutines can call Open on q at once. Give each packet that passes
 // to Accept on q, in packet order.

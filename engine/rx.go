@@ -14,6 +14,8 @@
 // many goroutines can run it at once. Accept then checks the replay window on
 // one goroutine, in packet order.
 //
+// Admit drops a packet with a bad header or no SA before a copy or a decrypt.
+//
 // A trunk SA is the receive SA of the packets between two relays: no VNI and
 // no source check. Receive and Open accept none of its packets.
 package engine
